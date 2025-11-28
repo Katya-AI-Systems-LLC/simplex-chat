@@ -62,6 +62,7 @@ import Simplex.Chat.Store.Messages
 import Simplex.Chat.Store.Profiles
 import Simplex.Chat.Store.Shared
 import Simplex.Chat.Types
+import Simplex.Chat.Types.MemberRelations
 import Simplex.Chat.Types.Preferences
 import Simplex.Chat.Types.Shared
 import Simplex.FileTransfer.Description (ValidFileDescription)
@@ -2615,13 +2616,13 @@ processAgentMessageConn vr user@User {userId} corrId agentConnId agentMessage = 
           withStore' (\db -> runExceptT $ getGroupMemberByMemberId db vr user gInfo memId) >>= \case
             Left _ -> messageError "x.grp.mem.inv error: referenced member does not exist"
             Right reMember -> do
-              introId <- withStore $ \db -> do
-                GroupMemberIntro {introId} <- getIntroduction db reMember m
-                liftIO $ updateIntroStatus db introId GMIntroInvReceived
-                pure introId
-              sendGroupMemberMessage gInfo reMember (XGrpMemFwd (memberInfo gInfo m) introInv) (Just introId) $
-                withStore' $
-                  \db -> updateIntroStatus db introId GMIntroInvForwarded
+              intro_ <- eitherToMaybe <$> withStore' (\db -> runExceptT $ getIntroduction db reMember m)
+              let introId_ = introId <$> intro_
+              forM_ introId_ $ \introId ->
+                withStore' $ \db -> updateIntroStatus db introId GMIntroInvReceived
+              sendGroupMemberMessage gInfo reMember (XGrpMemFwd (memberInfo gInfo m) introInv) introId_ $
+                forM_ introId_ $ \introId ->
+                  withStore' $ \db -> updateIntroStatus db introId GMIntroInvForwarded
         _ -> messageError "x.grp.mem.inv can be only sent by invitee member"
 
     xGrpMemFwd :: GroupInfo -> GroupMember -> MemberInfo -> IntroInvitation -> CM ()
@@ -2715,32 +2716,47 @@ processAgentMessageConn vr user@User {userId} corrId agentConnId agentMessage = 
           blocked = mrsBlocked restriction
 
     xGrpMemCon :: GroupInfo -> GroupMember -> MemberId -> CM ()
-    xGrpMemCon gInfo sendingMember memId = do
-      refMember <- withStore $ \db -> getGroupMemberByMemberId db vr user gInfo memId
-      case (memberCategory sendingMember, memberCategory refMember) of
-        (GCInviteeMember, GCInviteeMember) ->
-          withStore' (\db -> runExceptT $ getIntroduction db refMember sendingMember) >>= \case
-            Right intro -> inviteeXGrpMemCon intro
-            Left _ ->
+    xGrpMemCon gInfo sendingMem@GroupMember {relationsVector = sendingMemVec} memId = do
+      refMem@GroupMember {relationsVector = refMemVec} <-
+        withStore $ \db -> getGroupMemberByMemberId db vr user gInfo memId
+      when (isJust sendingMemVec) $
+        updateMemberVector "xGrpMemCon, sending member" sendingMem refMem
+      when (isJust refMemVec) $
+        updateMemberVector "xGrpMemCon, referenced member" refMem sendingMem
+      when (isNothing sendingMemVec || isNothing refMemVec) $
+        updateIntroductionRecord sendingMem refMem
+      where
+        updateMemberVector :: Text -> GroupMember -> GroupMember -> CM ()
+        updateMemberVector lockName member conMember =
+          withGroupMemberLock lockName (groupMemberId' member) $ do
+            vec <- withStore $ \db -> getMemberRelationsVector db member
+            let vec' = setMemberRelation (indexInGroup conMember) MRConnected vec
+            withStore' $ \db -> updateMemberRelationsVector db member vec'
+        updateIntroductionRecord :: GroupMember -> GroupMember -> CM ()
+        updateIntroductionRecord sendingMember refMember =
+          case (memberCategory sendingMember, memberCategory refMember) of
+            (GCInviteeMember, GCInviteeMember) ->
+              withStore' (\db -> runExceptT $ getIntroduction db refMember sendingMember) >>= \case
+                Right intro -> inviteeXGrpMemCon intro
+                Left _ ->
+                  withStore' (\db -> runExceptT $ getIntroduction db sendingMember refMember) >>= \case
+                    Right intro -> forwardMemberXGrpMemCon intro
+                    Left _ -> messageWarning "x.grp.mem.con: no introduction"
+            (GCInviteeMember, _) ->
+              withStore' (\db -> runExceptT $ getIntroduction db refMember sendingMember) >>= \case
+                Right intro -> inviteeXGrpMemCon intro
+                Left _ -> messageWarning "x.grp.mem.con: no introduction"
+            (_, GCInviteeMember) ->
               withStore' (\db -> runExceptT $ getIntroduction db sendingMember refMember) >>= \case
                 Right intro -> forwardMemberXGrpMemCon intro
-                Left _ -> messageWarning "x.grp.mem.con: no introduction"
-        (GCInviteeMember, _) ->
-          withStore' (\db -> runExceptT $ getIntroduction db refMember sendingMember) >>= \case
-            Right intro -> inviteeXGrpMemCon intro
-            Left _ -> messageWarning "x.grp.mem.con: no introduction"
-        (_, GCInviteeMember) ->
-          withStore' (\db -> runExceptT $ getIntroduction db sendingMember refMember) >>= \case
-            Right intro -> forwardMemberXGrpMemCon intro
-            Left _ -> messageWarning "x.grp.mem.con: no introductiosupportn"
-        -- Note: we can allow XGrpMemCon to all member categories if we decide to support broader group forwarding,
-        -- deduplication (see saveGroupRcvMsg, saveGroupFwdRcvMsg) already supports sending XGrpMemCon
-        -- to any forwarding member, not only host/inviting member;
-        -- database would track all members connections then
-        -- (currently it's done via group_member_intros for introduced connections only)
-        _ ->
-          messageWarning "x.grp.mem.con: neither member is invitee"
-      where
+                Left _ -> messageWarning "x.grp.mem.con: no introductiosupportn"
+            -- Note: we can allow XGrpMemCon to all member categories if we decide to support broader group forwarding,
+            -- deduplication (see saveGroupRcvMsg, saveGroupFwdRcvMsg) already supports sending XGrpMemCon
+            -- to any forwarding member, not only host/inviting member;
+            -- database would track all members connections then
+            -- (currently it's done via group_member_intros for introduced connections only)
+            _ ->
+              messageWarning "x.grp.mem.con: neither member is invitee"
         inviteeXGrpMemCon :: GroupMemberIntro -> CM ()
         inviteeXGrpMemCon GroupMemberIntro {introId, introStatus} = case introStatus of
           GMIntroReConnected -> updateStatus introId GMIntroConnected
@@ -3264,33 +3280,63 @@ runDeliveryJobWorker a deliveryKey Worker {doWork} = do
                                 filter memberCurrentOrPending <$> getAllIntroducedAndInvited
                             | otherwise ->
                                 filter memberCurrent <$> getAllIntroducedAndInvited
-                          DJSMemberSupport scopeGMId -> do
-                            -- moderators introduced to this invited member
-                            introducedModMs <-
-                              if memberCategory sender == GCInviteeMember
-                                then withStore' $ \db -> getForwardIntroducedModerators db vr user sender
-                                else pure []
-                            -- invited moderators to which this member was introduced
-                            invitedModMs <- withStore' $ \db -> getForwardInvitedModerators db vr user sender
-                            let modMs = introducedModMs <> invitedModMs
-                                modMs' = filter (\mem -> memberCurrent mem && maxVersion (memberChatVRange mem) >= groupKnockingVersion) modMs
-                            if scopeGMId == groupMemberId' sender
-                              then pure modMs'
-                              else
-                                withStore' (\db -> getForwardScopeMember db vr user sender scopeGMId) >>= \case
-                                  Just scopeMem -> pure $ scopeMem : modMs'
-                                  _ -> pure modMs'
+                          DJSMemberSupport scopeGMId ->
+                            case relationsVector sender of
+                              Nothing -> do
+                                -- moderators introduced to this invited member
+                                introducedModMs <-
+                                  if memberCategory sender == GCInviteeMember
+                                    then withStore' $ \db -> getForwardIntroducedModerators db vr user sender
+                                    else pure []
+                                -- invited moderators to which this member was introduced
+                                invitedModMs <- withStore' $ \db -> getForwardInvitedModerators db vr user sender
+                                let modMs = introducedModMs <> invitedModMs
+                                    modMs' = filter (\mem -> memberCurrent mem && maxVersion (memberChatVRange mem) >= groupKnockingVersion) modMs
+                                if scopeGMId == groupMemberId' sender
+                                  then pure modMs'
+                                  else
+                                    withStore' (\db -> getForwardScopeMember db vr user sender scopeGMId) >>= \case
+                                      Just scopeMem -> pure $ scopeMem : modMs'
+                                      _ -> pure modMs'
+                              Just vec -> do
+                                let introducedMemsIdxs = getMemberRelationsIndexes (\r -> r == MRIntroduced || r == MRIntroducedTo) vec
+                                mems <- withStore' $ \db -> getGroupMembersByIndexes db vr user gInfo introducedMemsIdxs
+                                let shouldForward mem@GroupMember {memberRole} =
+                                      memberRole >= GRModerator
+                                        && memberCurrent mem
+                                        && maxVersion (memberChatVRange mem) >= groupKnockingVersion
+                                    shouldForward' mem =
+                                      if scopeGMId == groupMemberId' sender
+                                        then shouldForward mem
+                                        else shouldForward mem || groupMemberId' mem == scopeGMId
+                                pure $ filter shouldForward' mems
                           where
-                            getAllIntroducedAndInvited = do
-                              ChatConfig {highlyAvailable} <- asks config
-                              -- members introduced to this invited member
-                              introducedMembers <-
-                                if memberCategory sender == GCInviteeMember
-                                  then withStore' $ \db -> getForwardIntroducedMembers db vr user sender highlyAvailable
-                                  else pure []
-                              -- invited members to which this member was introduced
-                              invitedMembers <- withStore' $ \db -> getForwardInvitedMembers db vr user sender highlyAvailable
-                              pure $ introducedMembers <> invitedMembers
+                            getAllIntroducedAndInvited =
+                              case relationsVector sender of
+                                Nothing ->
+                                  withGroupMemberLock "runDeliveryJobWorker" (groupMemberId' sender) $ do
+                                    ChatConfig {highlyAvailable} <- asks config
+                                    -- members introduced to this invited member
+                                    introducedMembers <-
+                                      if memberCategory sender == GCInviteeMember
+                                        then withStore' $ \db -> getForwardIntroducedMembers db vr user sender highlyAvailable
+                                        else pure []
+                                    -- invited members to which this member was introduced
+                                    invitedMembers <- withStore' $ \db -> getForwardInvitedMembers db vr user sender highlyAvailable
+                                    withStore' (\db -> getMemberRelationsVector_ db sender) >>= \case
+                                      Just _ -> pure () -- already has vector
+                                      Nothing -> do
+                                        -- connected member relations (relations vector migration hot path optimization)
+                                        connectedRelations <- withStore' $ \db -> getIntroConnectedRelations db (groupMemberId' sender)
+                                        let introducedRelations = map (\GroupMember {indexInGroup} -> (indexInGroup, MRIntroduced)) introducedMembers
+                                            introducedToRelations = map (\GroupMember {indexInGroup} -> (indexInGroup, MRIntroducedTo)) invitedMembers
+                                            relations = introducedRelations <> introducedToRelations <> connectedRelations
+                                            vec = MemberRelationsVector $ setRelations relations B.empty
+                                        withStore' $ \db -> updateMemberRelationsVector db sender vec
+                                    pure $ introducedMembers <> invitedMembers
+                                Just vec -> do
+                                  let introducedMemsIdxs = getMemberRelationsIndexes (\r -> r == MRIntroduced || r == MRIntroducedTo) vec
+                                  withStore' $ \db -> getGroupMembersByIndexes db vr user gInfo introducedMemsIdxs
               where
                 deliver :: ByteString -> [GroupMember] -> CM ()
                 deliver msgBody mems =
